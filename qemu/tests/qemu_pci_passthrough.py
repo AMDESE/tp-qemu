@@ -8,7 +8,7 @@ import os
 from avocado.core.exceptions import TestWarn
 from avocado.utils import genio, linux_modules, pci, process
 from virttest import cpu, env_process
-from virttest.utils_misc import verify_dmesg
+from virttest.utils_misc import verify_dmesg, verify_sev
 
 
 def run(test, params, env):  # pylint: disable=R0915
@@ -50,11 +50,58 @@ def run(test, params, env):  # pylint: disable=R0915
     expected_vcpus = params.get("smp_fixed", "2")
     trace_dir = params.get("trace_dir", "/sys/kernel/tracing")
     mode = params.get("mode", "x2apic")
+    secure_guest_type = params.get("vm_secure_guest_type", "")
     driver_list = []
     session = None
+    old_dma_limit = None
     vm = None
 
     try:
+
+        # TODO: Need to push this to avocado utils later on other util also
+        def set_dma_entry_limit():
+            """Set vfio dma_entry_limit based on guest RAM size (in pages)."""
+            dma_limit_path = "/sys/module/vfio_iommu_type1/parameters/dma_entry_limit"
+            if not os.path.exists(dma_limit_path):
+                test.cancel(f"{dma_limit_path} not found")
+            current_dma_entry_limit = int(genio.read_file(dma_limit_path).strip())
+
+            guest_mem_mb = int(params.get("mem", 2048))
+            page_size_bytes = os.sysconf("SC_PAGE_SIZE")
+
+            # Worst case: one vfio DMA entry per host page of guest RAM, doubled as
+            # headroom for ram-device (BAR) mappings and other non-RAM entries.
+            required_dma_entry_limit = min(
+                (guest_mem_mb * 1024**2 // page_size_bytes) * 2, 0xFFFFFFFF
+            )
+
+            if current_dma_entry_limit < required_dma_entry_limit:
+                test.log.info(
+                    "vfio dma_entry_limit %s -> %s",
+                    current_dma_entry_limit,
+                    required_dma_entry_limit,
+                )
+                genio.write_file_or_fail(dma_limit_path, str(required_dma_entry_limit))
+            return current_dma_entry_limit
+
+        # TODO: Need to push this to avocado utils later
+        def check_host_snp_support():
+            """
+            Cancel the test if SEV-SNP is not supported or enabled on the host.
+            Checks /sys/module/kvm_amd/parameters/sev_snp.
+            """
+            sev_snp_path = "/sys/module/kvm_amd/parameters/sev_snp"
+            try:
+                sev_snp = genio.read_one_line(sev_snp_path).strip()
+            except OSError as e:
+                test.cancel(
+                    "SEV-SNP is not supported on the host: "
+                    f"{sev_snp_path} unavailable ({e})"
+                )
+            if sev_snp not in ("Y", "y", "1"):
+                test.cancel(
+                    f"SEV-SNP is not enabled on the host ({sev_snp_path} = {sev_snp})"
+                )
 
         def configure_module(module, config):
             """
@@ -195,7 +242,6 @@ def run(test, params, env):  # pylint: disable=R0915
 
             except Exception as e:
                 test.cancel(f"Not able to attach vfio drive to {device}. Reason: {e}")
-
         def check_kernel_logs(pattern):
             """
             Check if "pattern" is present in kernel logs.
@@ -241,6 +287,9 @@ def run(test, params, env):  # pylint: disable=R0915
             test.log.debug(f"Debug: {session.cmd_output('df -h')}")
             test.log.debug(f"Debug: {session.cmd_output('dmesg')}")
 
+        if secure_guest_type == "snp":
+            check_host_snp_support()
+
         # Check system support for avic or x2avic
         if kvm_probe_module_parameters == "avic=1":
             configure_module("msr", "CONFIG_X86_MSR")
@@ -275,6 +324,8 @@ def run(test, params, env):  # pylint: disable=R0915
         # Start KVM exit tracing to monitor AVIC/x2AVIC hardware interrupt acceleration.
         if kvm_probe_module_parameters == "avic=1":
             setup_kvm_exit_ftrace()
+        if secure_guest_type == "snp" and pci_device:
+            old_dma_limit = set_dma_entry_limit()
 
         params["start_vm"] = "yes"
         vm = env.get_vm(params["main_vm"])
@@ -302,6 +353,10 @@ def run(test, params, env):  # pylint: disable=R0915
             guest_system_details(session)
             raise TestWarn(f"Guest booted with warn/error kernel logs")
 
+        # Guest-side validation (after VM creation)
+        if secure_guest_type == "snp":
+            verify_sev(session, params, vm)
+
         # Collect guest system details
         guest_system_details(session)
 
@@ -318,6 +373,12 @@ def run(test, params, env):  # pylint: disable=R0915
         if kvm_probe_module_parameters == "avic=1":
             disable_kvm_exit_trace()
 
+        if old_dma_limit is not None:
+            test.log.info("Restoring dma_entry_limit to %s", old_dma_limit)
+            genio.write_file_or_fail(
+                "/sys/module/vfio_iommu_type1/parameters/dma_entry_limit",
+                str(old_dma_limit),
+            )
         if pci_device != "" and driver_list:
             for i in range(len(pci_device.split(" "))):
                 cmd = f"lspci -s {pci_device.split(' ')[i]}"
